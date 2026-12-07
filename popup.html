@@ -1,0 +1,54 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ChronoTab</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div>
+        <h1>ChronoTab</h1>
+        <p class="sub">Tab lifecycle & activity monitor</p>
+      </div>
+      <div class="pill" id="status-pill">Tracking</div>
+    </header>
+
+    <section class="cards">
+      <div class="card">
+        <div class="card-label">This tab age</div>
+        <div class="card-value" id="open-val">--:--:--</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Active</div>
+        <div class="card-value green" id="active-val">--:--:--</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Unused</div>
+        <div class="card-value amber" id="inactive-val">--:--:--</div>
+      </div>
+    </section>
+
+    <section class="meta" id="meta">
+      <div class="meta-domain" id="meta-domain">—</div>
+      <div class="meta-line" id="meta-opened">Opened: —</div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab active" data-view="open">Open tabs</button>
+      <button class="tab" data-view="history">History</button>
+      <button class="tab" data-view="domains">Domains</button>
+    </nav>
+
+    <main class="list" id="list"></main>
+
+    <footer class="footer">
+      <span class="footnote" id="footnote">Local-only tracking. No page content collected.</span>
+      <button class="btn" id="refresh">Refresh</button>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
