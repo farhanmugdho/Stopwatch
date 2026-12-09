@@ -440,7 +440,16 @@ async function reconcile(reason = 'reconcile') {
 async function handleTabCreated(tab) {
   const at = nowISO();
   touchSeen(at);
-  ensureSessionForTab(tab, at);
+  const session = ensureSessionForTab(tab, at);
+  if (tab && tab.active) {
+    state.activeTabId = tab.id;
+    state.activeWindowId = tab.windowId;
+    state.focused = true;
+    if (state.idleState !== 'locked') state.idleState = 'active';
+    markAllInactiveExcept(tab.id, at);
+  } else {
+    syncSessionActivity(session, tab.id, at);
+  }
   scheduleSave();
 }
 
@@ -472,7 +481,13 @@ async function handleTabUpdated(tabId, changeInfo, tab) {
     session.title = changeInfo.title;
     changed = true;
   }
-  if (changeInfo.status === 'complete' || changed) {
+  if (tab && tab.active) {
+    state.activeTabId = tab.id;
+    state.activeWindowId = tab.windowId;
+    state.focused = true;
+    if (state.idleState !== 'locked') state.idleState = 'active';
+    markAllInactiveExcept(tab.id, at);
+  } else if (changeInfo.status === 'complete' || changed) {
     // Make sure activity state is correct (handles cases where events were missed)
     syncSessionActivity(session, tabId, at);
   }
