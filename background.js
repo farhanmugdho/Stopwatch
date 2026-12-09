@@ -246,7 +246,7 @@ function markAllInactiveExcept(activeTabId, at) {
 }
 
 async function refreshFocusAndIdle() {
-  // Refresh idle state from actual API (don\'t guess)
+  // Refresh idle state from actual API (don't guess)
   try {
     const idle = await chrome.idle.queryState(60);
     if (idle) state.idleState = idle;
@@ -266,18 +266,17 @@ async function refreshFocusAndIdle() {
   } catch (_) {}
 
   // Fallback to last focused window
-  try {
-    const win = await chrome.windows.getLastFocused({ populate: false, windowTypes: ["normal"] });
-    if (win && !isIgnorableWindowId(win.id)) {
-      if (win.focused) {
+  if (!focused) {
+    try {
+      const win = await chrome.windows.getLastFocused({ populate: false, windowTypes: ["normal"] });
+      if (win && !isIgnorableWindowId(win.id) && win.focused) {
         focused = true;
         focusedWindowId = win.id;
-      } else if (focusedWindowId == null) {
-        // Keep as candidate only; don't mark focused just because it's last focused.
+      } else if (win && !isIgnorableWindowId(win.id) && focusedWindowId == null) {
         focusedWindowId = win.id;
       }
-    }
-  } catch (_) {}
+    } catch (_) {}
+  }
 
   if (focused && focusedWindowId != null) {
     state.focused = true;
@@ -289,9 +288,24 @@ async function refreshFocusAndIdle() {
       }
     } catch (_) {}
   } else {
-    // No clearly focused normal window. This usually means another app has focus.
+    // Window focus can be unreliable on some platforms. Keep recent activity signal if fresh.
+    const recentSignalMs = state.lastActiveSignalAt ? (Date.now() - new Date(state.lastActiveSignalAt).getTime()) : Infinity;
+    const hasFreshSignal = recentSignalMs >= 0 && recentSignalMs < 45000 && state.lastActiveSignalTabId != null;
+    if (hasFreshSignal) {
+      try {
+        const tab = await chrome.tabs.get(state.lastActiveSignalTabId);
+        if (tab && tab.active && tab.id != null) {
+          state.focused = true;
+          state.activeWindowId = tab.windowId;
+          state.activeTabId = tab.id;
+          // don't override idleState here
+          return;
+        }
+      } catch (_) {}
+    }
+
+    // No clearly focused normal window. Treat as not focused.
     state.focused = false;
-    // If we still know a last-focused window, keep activeTabId in sync for when focus returns.
     if (focusedWindowId != null) {
       state.activeWindowId = focusedWindowId;
       try {
@@ -301,7 +315,7 @@ async function refreshFocusAndIdle() {
         }
       } catch (_) {}
     } else {
-      state.activeTabId = null;
+      // keep last known activeTabId; do not clear aggressively
     }
   }
 
@@ -848,22 +862,38 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // Refresh real focus/idle state before reporting to avoid stale "active"
       await refreshFocusAndIdle();
 
-      // Strong signal from the page itself: a visible active tab is the one the user is using.
-      if (msg.client && msg.client.visible && sender && sender.tab && sender.tab.id === tabId && sender.tab.active) {
-        state.focused = true;
-        state.activeWindowId = sender.tab.windowId;
-        state.activeTabId = tabId;
-        state.idleState = 'active';
+      // Strong signal from the page itself: a visible tab that is the active tab is being used.
+      // This takes priority over chrome.windows focus heuristics which can be flaky.
+      if (msg.client && msg.client.visible && sender && sender.tab && sender.tab.id === tabId) {
+        if (sender.tab.active) {
+          state.focused = true;
+          state.activeWindowId = sender.tab.windowId;
+          state.activeTabId = tabId;
+          state.idleState = 'active';
+          state.lastActiveSignalAt = at;
+          state.lastActiveSignalTabId = tabId;
+        } else {
+          // Visible but not active tab (rare) - do not mark active.
+        }
       } else {
-        // Trust the requesting tab when it is clearly active in a focused window.
+        // Fallback: trust the requesting tab when it is clearly active in a focused window.
         try {
           const tab = await chrome.tabs.get(tabId);
           if (tab && tab.active && tab.windowId != null && !isIgnorableWindowId(tab.windowId)) {
             const win = await chrome.windows.get(tab.windowId);
+            const pageVisible = !!(msg && msg.client && msg.client.visible);
             if (win && win.focused) {
               state.focused = true;
               state.activeWindowId = tab.windowId;
               state.activeTabId = tab.id;
+            } else if (pageVisible) {
+              // Page says it's visible; treat as active even if window.focused is unreliable.
+              state.focused = true;
+              state.activeWindowId = tab.windowId;
+              state.activeTabId = tab.id;
+              state.idleState = 'active';
+              state.lastActiveSignalAt = at;
+              state.lastActiveSignalTabId = tabId;
             }
           }
         } catch (_) {}
@@ -908,6 +938,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           state.activeWindowId = tab.windowId;
           state.activeTabId = tab.id;
           state.idleState = 'active';
+          state.lastActiveSignalAt = at;
+          state.lastActiveSignalTabId = tab.id;
           ensureSessionForTab(tab, at);
           markAllInactiveExcept(tab.id, at);
           scheduleSave();
