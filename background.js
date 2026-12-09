@@ -865,43 +865,58 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // Strongest signal: the page itself reports it is visible and is the active tab.
       // This fixes flaky window.focused behavior (common cause of inverted active/unused).
       const pageVisible = !!(msg && msg.client && msg.client.visible);
-      if (pageVisible && sender && sender.tab && sender.tab.id === tabId && sender.tab.active) {
+      const senderTab = (sender && sender.tab) ? sender.tab : null;
+      let resolvedTab = senderTab;
+      if (!resolvedTab) {
+        try { resolvedTab = await chrome.tabs.get(tabId); } catch (_) { resolvedTab = null; }
+      }
+
+      if (pageVisible && resolvedTab && resolvedTab.id === tabId && resolvedTab.active) {
+        // Visible + active tab => actively being used (unless system is locked).
         state.focused = true;
-        state.activeWindowId = sender.tab.windowId;
+        state.activeWindowId = resolvedTab.windowId;
         state.activeTabId = tabId;
-        if (state.idleState === 'locked') {
-          // keep locked
-        } else {
-          state.idleState = 'active';
-        }
+        if (state.idleState !== 'locked') state.idleState = 'active';
         state.lastActiveSignalAt = at;
         state.lastActiveSignalTabId = tabId;
+      } else if (pageVisible && resolvedTab && resolvedTab.id === tabId && !resolvedTab.active) {
+        // Tab is visible in page terms but not active in its window (rare) -> not active.
+        if (state.activeTabId === tabId) {
+          // let focus resolution decide the real active tab
+        }
       } else {
-        // Fallback: trust the requesting tab when it is clearly active in a focused window.
+        // Fallback: use chrome tab/window state.
         try {
-          const tab = await chrome.tabs.get(tabId);
+          const tab = resolvedTab || await chrome.tabs.get(tabId);
           if (tab && tab.active && tab.windowId != null && !isIgnorableWindowId(tab.windowId)) {
-            const win = await chrome.windows.get(tab.windowId);
-            if ((win && win.focused) || pageVisible) {
+            let winFocused = false;
+            try {
+              const win = await chrome.windows.get(tab.windowId);
+              winFocused = !!(win && win.focused);
+            } catch (_) {}
+            if (winFocused || pageVisible) {
               state.focused = true;
               state.activeWindowId = tab.windowId;
               state.activeTabId = tab.id;
-              if (pageVisible && state.idleState !== 'locked') state.idleState = 'active';
+              if (state.idleState !== 'locked') state.idleState = 'active';
               if (pageVisible) {
                 state.lastActiveSignalAt = at;
                 state.lastActiveSignalTabId = tab.id;
               }
             }
-          } else if (pageVisible && tab && tab.active) {
-            // Last resort: visible active tab, even if window focus is unknown.
-            state.focused = true;
-            state.activeWindowId = tab.windowId;
-            state.activeTabId = tab.id;
-            if (state.idleState !== 'locked') state.idleState = 'active';
-            state.lastActiveSignalAt = at;
-            state.lastActiveSignalTabId = tab.id;
           }
         } catch (_) {}
+      }
+
+      // Extra fallback: if we still have no focused active tab, but this page says it's visible
+      // and is the active tab, trust it.
+      if (pageVisible && resolvedTab && resolvedTab.active && state.activeTabId !== tabId) {
+        state.focused = true;
+        state.activeWindowId = resolvedTab.windowId;
+        state.activeTabId = tabId;
+        if (state.idleState !== 'locked') state.idleState = 'active';
+        state.lastActiveSignalAt = at;
+        state.lastActiveSignalTabId = tabId;
       }
 
       markAllInactiveExcept(state.activeTabId, at);

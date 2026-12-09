@@ -167,6 +167,7 @@
       <div class="panel-header">
         <div class="panel-title">ChronoTab</div>
         <div class="panel-sub" id="panel-sub">Tracking this tab's lifetime and activity.</div>
+        <div class="panel-sub" id="panel-domain-time" style="margin-top:6px;color:#cbd5e1;"></div>
       </div>
       <div class="summary">
         <div class="stat"><div class="stat-label">Tab age</div><div class="stat-value" id="stat-open">--:--:--</div></div>
@@ -208,6 +209,7 @@
   const statInactive = shadow.getElementById('stat-inactive');
   const hintEl = shadow.getElementById('hint');
   const panelSub = shadow.getElementById('panel-sub');
+  const panelDomainTime = shadow.getElementById('panel-domain-time');
   const refreshBtn = shadow.getElementById('refresh-btn');
   const clearHistoryBtn = shadow.getElementById('clear-history-btn');
   const resetBtn = shadow.getElementById('reset-btn');
@@ -303,6 +305,7 @@
       statActive.textContent = '--:--:--';
       statInactive.textContent = '--:--:--';
       panelSub.textContent = 'No tracking data for this tab yet.';
+      panelDomainTime.textContent = '';
       return;
     }
     const { openMs, activeMs, inactiveMs } = computeLive(cur);
@@ -311,6 +314,17 @@
     statInactive.textContent = fmtDuration(inactiveMs);
     const domain = cur.domain || 'this tab';
     panelSub.textContent = `${domain} • opened ${fmtLocal(cur.openedAt)}`;
+
+    // Show total time for this domain (all sessions for same domain: open + history)
+    const all = [...(snapshot?.sessions || []), ...(snapshot?.history || [])].filter(s => (s.domain || 'unknown') === domain);
+    let domOpen = 0, domActive = 0, domInactive = 0;
+    for (const s of all) {
+      const live = (s.closedAt ? { openMs: s.openMs, activeMs: s.activeMs, inactiveMs: s.inactiveMs } : computeLive(s));
+      domOpen += live.openMs || 0;
+      domActive += live.activeMs || 0;
+      domInactive += live.inactiveMs || 0;
+    }
+    panelDomainTime.textContent = all.length ? `This site total: ${fmtDuration(domOpen)} (active ${fmtDuration(domActive)} • unused ${fmtDuration(domInactive)})` : '';
   }
 
   function renderOpenTabs() {
