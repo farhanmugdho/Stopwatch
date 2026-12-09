@@ -241,33 +241,66 @@ function markAllInactiveExcept(activeTabId, at) {
 }
 
 async function refreshFocusAndIdle() {
-  // Refresh idle state from actual API (don't guess)
+  // Refresh idle state from actual API (don\'t guess)
   try {
     const idle = await chrome.idle.queryState(60);
     if (idle) state.idleState = idle;
   } catch (_) {}
 
-  // Refresh focused window / active tab
+  let focusedWindowId = null;
+  let focused = false;
+
+  // Prefer getAll() because it reliably reports a focused window when one exists.
   try {
-    const win = await chrome.windows.getLastFocused({ populate: false });
-    if (win) {
-      state.focused = !!win.focused;
-      state.activeWindowId = win.id;
+    const wins = await chrome.windows.getAll({ populate: false, windowTypes: ["normal"] });
+    const focusedWin = wins.find(w => w.focused && !isIgnorableWindowId(w.id));
+    if (focusedWin) {
+      focused = true;
+      focusedWindowId = focusedWin.id;
+    }
+  } catch (_) {}
+
+  // Fallback to last focused window
+  try {
+    const win = await chrome.windows.getLastFocused({ populate: false, windowTypes: ["normal"] });
+    if (win && !isIgnorableWindowId(win.id)) {
       if (win.focused) {
-        const [activeTab] = await chrome.tabs.query({ active: true, windowId: win.id });
+        focused = true;
+        focusedWindowId = win.id;
+      } else if (focusedWindowId == null) {
+        // Keep as candidate only; don't mark focused just because it's last focused.
+        focusedWindowId = win.id;
+      }
+    }
+  } catch (_) {}
+
+  if (focused && focusedWindowId != null) {
+    state.focused = true;
+    state.activeWindowId = focusedWindowId;
+    try {
+      const [activeTab] = await chrome.tabs.query({ active: true, windowId: focusedWindowId });
+      if (activeTab && activeTab.id != null) {
+        state.activeTabId = activeTab.id;
+      }
+    } catch (_) {}
+  } else {
+    // No clearly focused normal window. This usually means another app has focus.
+    state.focused = false;
+    // If we still know a last-focused window, keep activeTabId in sync for when focus returns.
+    if (focusedWindowId != null) {
+      state.activeWindowId = focusedWindowId;
+      try {
+        const [activeTab] = await chrome.tabs.query({ active: true, windowId: focusedWindowId });
         if (activeTab && activeTab.id != null) {
           state.activeTabId = activeTab.id;
         }
-      } else {
-        // Window exists but not focused (e.g. devtools focus?) - treat as unfocused
-        state.focused = false;
-      }
+      } catch (_) {}
+    } else {
+      state.activeTabId = null;
     }
-  } catch (_) {
-    // Fallback: keep existing state
   }
 
-  // If we couldn't determine an active tab but a window is focused, try lastFocusedWindow
+  // Final fallback: if somehow focused but activeTabId missing, use lastFocusedWindow query.
   if (state.focused && state.activeTabId == null) {
     try {
       const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -376,6 +409,8 @@ async function reconcile(reason = 'reconcile') {
     }
   }
 
+  // Re-resolve focus state once more to reduce race conditions around wake/focus events.
+  await refreshFocusAndIdle();
   // Normalize activity states for all current sessions (from now, not lastSeen)
   markAllInactiveExcept(state.activeTabId, at);
   touchSeen(at);
@@ -595,11 +630,27 @@ async function getSnapshotForTab(tabId) {
   try { tab = await chrome.tabs.get(tabId); } catch (_) {}
   if (tab) ensureSessionForTab(tab, at);
 
+  // If this tab is the currently active tab in a focused window, trust that.
+  // This fixes cases where focus events were missed or reported inconsistently.
+  if (tab && tab.active && tab.windowId != null) {
+    try {
+      const win = await chrome.windows.get(tab.windowId);
+      if (win && win.focused) {
+        state.focused = true;
+        state.activeWindowId = tab.windowId;
+        state.activeTabId = tab.id;
+      }
+    } catch (_) {}
+  }
+
   const current = getSessionByTabId(tabId);
-  // Ensure current tab's interval reflects latest focus/idle state
+  // Ensure current tab\'s interval reflects latest focus/idle state
   if (current && tab) {
     normalizeSessionTiming(current, at);
     syncSessionActivity(current, tab.id, at);
+  } else if (current) {
+    normalizeSessionTiming(current, at);
+    syncSessionActivity(current, tabId, at);
   }
 
   const sessions = Object.values(state.sessions)
@@ -813,6 +864,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // On browser restart, reconcile() will also close stale sessions using lastSeenAt.
   await reconcile(browserRestartDetected ? 'startup' : 'wakeup');
 })().catch(console.error);
+
+
+
 
 
 
