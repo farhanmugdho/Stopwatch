@@ -3,9 +3,15 @@
 
 const STORAGE_KEY = 'chronotab_state';
 const MAX_HISTORY = 500; // cap history to avoid unbounded growth
+const HEARTBEAT_ALARM = 'chronotab-heartbeat';
+const SUSPEND_GAP_MS = 3 * 60 * 1000; // if no heartbeat for >3 min, don't count the gap as active/unused
 
 function nowISO() {
   return new Date().toISOString();
+}
+
+function nowMs() {
+  return Date.now();
 }
 
 function uid() {
@@ -30,7 +36,8 @@ function defaultState() {
     activeTabId: null,
     activeWindowId: null,
     focused: true,
-    idleState: 'active' // 'active' | 'idle' | 'locked'
+    idleState: 'active', // 'active' | 'idle' | 'locked'
+    lastSeenAt: null     // global last-seen timestamp (ISO)
   };
 }
 
@@ -38,6 +45,9 @@ let state = defaultState();
 let saveTimer = null;
 let saving = false;
 let pendingSave = false;
+let initialized = false;
+let initPromise = null;
+let browserRestartDetected = false;
 
 async function loadState() {
   const res = await chrome.storage.local.get(STORAGE_KEY);
@@ -65,13 +75,66 @@ function scheduleSave() {
 
 async function saveNow() {
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
-  await chrome.storage.local.set({ [STORAGE_KEY]: state });
+  saving = true;
+  try {
+    await chrome.storage.local.set({ [STORAGE_KEY]: state });
+  } finally {
+    saving = false;
+    pendingSave = false;
+  }
 }
 
 function getSessionByTabId(tabId) {
   const sid = state.tabToSession[String(tabId)];
   if (!sid) return null;
   return state.sessions[sid] || null;
+}
+
+function normalizeSessionTiming(session, at) {
+  if (!session) return;
+  // Ensure openedAt is valid and not in the future
+  const nowT = new Date(at).getTime();
+  const openedT = new Date(session.openedAt).getTime();
+  if (!Number.isFinite(openedT) || openedT > nowT) {
+    session.openedAt = at;
+  }
+  // Drop broken intervals and clamp times
+  const fixed = [];
+  for (const itv of (session.intervals || [])) {
+    if (!itv || !itv.startAt) continue;
+    const s = new Date(itv.startAt).getTime();
+    if (!Number.isFinite(s)) continue;
+    const start = Math.max(new Date(session.openedAt).getTime(), Math.min(s, nowT));
+    let end = null;
+    if (itv.endAt) {
+      const e = new Date(itv.endAt).getTime();
+      if (Number.isFinite(e)) end = Math.max(start, Math.min(e, nowT));
+    }
+    // Skip zero-negative intervals that are closed
+    if (end != null && end < start) continue;
+    // Avoid duplicate open intervals at the end; keep last open one only
+    fixed.push({ state: itv.state === 'active' ? 'active' : 'inactive', startAt: new Date(start).toISOString(), endAt: end != null ? new Date(end).toISOString() : null });
+  }
+  // Merge adjacent intervals of same state
+  const merged = [];
+  for (const itv of fixed.sort((a,b)=>new Date(a.startAt)-new Date(b.startAt))) {
+    const last = merged[merged.length - 1];
+    if (last && last.state === itv.state) {
+      // if last is open or overlaps/touches
+      const lastEnd = last.endAt ? new Date(last.endAt).getTime() : null;
+      const curStart = new Date(itv.startAt).getTime();
+      if (lastEnd == null) {
+        // keep open
+        continue;
+      }
+      if (curStart <= lastEnd + 1000) {
+        last.endAt = itv.endAt ? (new Date(itv.endAt) > new Date(last.endAt) ? itv.endAt : last.endAt) : last.endAt;
+        continue;
+      }
+    }
+    merged.push(itv);
+  }
+  session.intervals = merged;
 }
 
 function closeOpenInterval(session, endAt) {
@@ -103,6 +166,10 @@ function syncSessionActivity(session, tabId, at) {
   const shouldBeActive = isTabActiveNow(tabId);
   startInterval(session, shouldBeActive ? 'active' : 'inactive', at);
   session.lastSeenAt = at;
+}
+
+function touchSeen(at) {
+  state.lastSeenAt = at;
 }
 
 function createSessionForTab(tab, at) {
@@ -142,18 +209,22 @@ function ensureSessionForTab(tab, at) {
   return session;
 }
 
-function closeSessionForTabId(tabId, at, reason) {
-  const session = getSessionByTabId(tabId);
-  if (!session) return;
+function finalizeClosedSession(session, at, reason, estimated) {
   closeOpenInterval(session, at);
   session.closedAt = at;
   session.closeReason = reason || 'closed';
+  session.closedEstimated = !!estimated;
   session.lastSeenAt = at;
-  // Move to history
   state.history.unshift({ ...session });
   if (state.history.length > MAX_HISTORY) state.history.length = MAX_HISTORY;
-  delete state.tabToSession[String(tabId)];
+  delete state.tabToSession[String(session.tabId)];
   delete state.sessions[session.sessionId];
+}
+
+function closeSessionForTabId(tabId, at, reason, estimated = false) {
+  const session = getSessionByTabId(tabId);
+  if (!session) return;
+  finalizeClosedSession(session, at, reason, estimated);
 }
 
 function markAllInactiveExcept(activeTabId, at) {
@@ -169,39 +240,109 @@ function markAllInactiveExcept(activeTabId, at) {
   }
 }
 
-async function reconcile() {
+async function refreshFocusAndIdle() {
+  // Refresh idle state from actual API (don't guess)
+  try {
+    const idle = await chrome.idle.queryState(60);
+    if (idle) state.idleState = idle;
+  } catch (_) {}
+
+  // Refresh focused window / active tab
+  try {
+    const win = await chrome.windows.getLastFocused({ populate: false });
+    if (win) {
+      state.focused = !!win.focused;
+      state.activeWindowId = win.id;
+      if (win.focused) {
+        const [activeTab] = await chrome.tabs.query({ active: true, windowId: win.id });
+        if (activeTab && activeTab.id != null) {
+          state.activeTabId = activeTab.id;
+        }
+      } else {
+        // Window exists but not focused (e.g. devtools focus?) - treat as unfocused
+        state.focused = false;
+      }
+    }
+  } catch (_) {
+    // Fallback: keep existing state
+  }
+
+  // If we couldn't determine an active tab but a window is focused, try lastFocusedWindow
+  if (state.focused && state.activeTabId == null) {
+    try {
+      const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (activeTab && activeTab.id != null) {
+        state.activeTabId = activeTab.id;
+        state.activeWindowId = activeTab.windowId;
+      }
+    } catch (_) {}
+  }
+}
+
+async function reconcile(reason = 'reconcile') {
   const at = nowISO();
+  const lastSeen = state.lastSeenAt;
+  const restartGap = browserRestartDetected;
+
   let tabs = [];
   try {
     tabs = await chrome.tabs.query({});
   } catch (e) {
     tabs = [];
   }
+
+  await refreshFocusAndIdle();
   const seenTabIds = new Set();
 
-  // Determine focused active tab
-  try {
-    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (activeTab) {
-      state.activeTabId = activeTab.id;
-      state.activeWindowId = activeTab.windowId;
+  // Detect service-worker suspension gap (missed heartbeats) on wake/reconcile.
+  let gapDetected = false;
+  if (!restartGap && lastSeen) {
+    const gapMs = Math.max(0, new Date(at).getTime() - new Date(lastSeen).getTime());
+    if (gapMs > SUSPEND_GAP_MS) {
+      gapDetected = true;
+      for (const s of Object.values(state.sessions)) {
+        const last = (s.intervals || [])[s.intervals.length - 1];
+        if (last && !last.endAt) {
+          last.endAt = lastSeen;
+          const ms = Math.max(0, new Date(lastSeen) - new Date(last.startAt));
+          if (last.state === 'active') s.activeMs = (s.activeMs || 0) + ms;
+          else s.inactiveMs = (s.inactiveMs || 0) + ms;
+          // Attribute the unobserved gap to inactive (not active) so we do not overcount.
+          if (new Date(at).getTime() > new Date(lastSeen).getTime()) {
+            s.intervals.push({ state: 'inactive', startAt: lastSeen, endAt: at });
+            s.inactiveMs = (s.inactiveMs || 0) + Math.max(0, new Date(at) - new Date(lastSeen));
+          }
+        } else {
+          if (new Date(at).getTime() > new Date(lastSeen).getTime()) {
+            s.intervals = s.intervals || [];
+            s.intervals.push({ state: 'inactive', startAt: lastSeen, endAt: at });
+            s.inactiveMs = (s.inactiveMs || 0) + Math.max(0, new Date(at) - new Date(lastSeen));
+          }
+        }
+        s.lastSeenAt = at;
+      }
     }
-  } catch (_) {}
+  }
 
   for (const tab of tabs) {
     if (tab.id == null) continue;
     seenTabIds.add(String(tab.id));
     const existing = getSessionByTabId(tab.id);
     if (!existing) {
-      createSessionForTab(tab, at);
+      // If a long gap happened, we cannot know when this tab was opened; mark as first observed.
+      const session = createSessionForTab(tab, at);
+      if (gapDetected) {
+        session.openObservedAt = at;
+        session.openedEstimated = true;
+      }
     } else {
-      // Update metadata and make sure interval is not dangling in a bad way
+      // Update metadata
       existing.url = tab.url || existing.url;
       existing.domain = domainFromUrl(existing.url);
       existing.title = tab.title || existing.title;
       existing.windowId = tab.windowId;
       existing.lastSeenAt = at;
-      // If there is no open interval (e.g. after restart), start one
+      // If there is no open interval (e.g. after restart/gap), start one from now
       const last = existing.intervals[existing.intervals.length - 1];
       if (!last || last.endAt) {
         startInterval(existing, isTabActiveNow(tab.id) ? 'active' : 'inactive', at);
@@ -214,32 +355,53 @@ async function reconcile() {
     if (!seenTabIds.has(tabIdStr)) {
       const session = getSessionByTabId(Number(tabIdStr));
       if (session) {
-        // We don't know exact close time; mark as estimated at reconciliation
-        closeOpenInterval(session, at);
-        session.closedAt = at;
-        session.closeReason = 'unknown (browser closed/restart)';
-        session.closedEstimated = true;
-        session.lastSeenAt = at;
-        state.history.unshift({ ...session });
-        delete state.sessions[session.sessionId];
+        // If this is a browser restart or a long suspension gap, the tab may have closed
+        // while we were not observing. Use lastSeenAt to avoid counting the gap as usage.
+        let endAt = at;
+        let estimated = false;
+        let closeReason = 'closed';
+        if (restartGap && lastSeen) {
+          endAt = lastSeen;
+          estimated = true;
+          closeReason = 'unknown (browser closed/restart)';
+        } else if (gapDetected && lastSeen) {
+          endAt = lastSeen;
+          estimated = true;
+          closeReason = 'unknown (closed during suspension)';
+        } else if (reason === 'startup' && lastSeen) {
+          estimated = true;
+          closeReason = 'unknown (browser closed/restart)';
+          endAt = lastSeen;
+        } else {
+          // Normal case: tab disappeared recently (closed). Use now.
+          closeReason = 'closed';
+          estimated = false;
+          endAt = at;
+        }
+        finalizeClosedSession(session, endAt, closeReason, estimated);
+      } else {
+        delete state.tabToSession[tabIdStr];
       }
-      delete state.tabToSession[tabIdStr];
     }
   }
 
-  // Normalize activity states
+  // Normalize activity states for all current sessions (from now, not lastSeen)
   markAllInactiveExcept(state.activeTabId, at);
+  touchSeen(at);
   await saveNow();
+  browserRestartDetected = false; // only apply once
 }
 
 async function handleTabCreated(tab) {
   const at = nowISO();
+  touchSeen(at);
   ensureSessionForTab(tab, at);
   scheduleSave();
 }
 
 async function handleTabActivated(activeInfo) {
   const at = nowISO();
+  touchSeen(at);
   state.activeTabId = activeInfo.tabId;
   state.activeWindowId = activeInfo.windowId;
   // Ensure session exists
@@ -253,6 +415,7 @@ async function handleTabActivated(activeInfo) {
 
 async function handleTabUpdated(tabId, changeInfo, tab) {
   const at = nowISO();
+  touchSeen(at);
   const session = ensureSessionForTab(tab, at);
   let changed = false;
   if (changeInfo.url) {
@@ -264,35 +427,88 @@ async function handleTabUpdated(tabId, changeInfo, tab) {
     session.title = changeInfo.title;
     changed = true;
   }
-  if (changeInfo.status || changed) {
-    session.lastSeenAt = at;
-    scheduleSave();
+  if (changeInfo.status === 'complete' || changed) {
+    // Make sure activity state is correct (handles cases where events were missed)
+    syncSessionActivity(session, tabId, at);
   }
+  session.lastSeenAt = at;
+  scheduleSave();
 }
 
 async function handleTabRemoved(tabId) {
   const at = nowISO();
-  closeSessionForTabId(tabId, at, 'closed');
-  if (state.activeTabId === tabId) state.activeTabId = null;
+  touchSeen(at);
+  closeSessionForTabId(tabId, at, 'closed', false);
+  if (state.activeTabId === tabId) {
+    state.activeTabId = null;
+    // Try to find the new active tab in the focused window
+    try {
+      if (state.focused && state.activeWindowId != null) {
+        const [activeTab] = await chrome.tabs.query({ active: true, windowId: state.activeWindowId });
+        if (activeTab && activeTab.id != null) {
+          state.activeTabId = activeTab.id;
+          ensureSessionForTab(activeTab, at);
+        }
+      }
+    } catch (_) {}
+    markAllInactiveExcept(state.activeTabId, at);
+  }
   scheduleSave();
+}
+
+function isIgnorableWindowId(windowId) {
+  return windowId == null || windowId === chrome.windows.WINDOW_ID_NONE || windowId < 0;
 }
 
 async function handleWindowFocusChanged(windowId) {
   const at = nowISO();
-  if (windowId === chrome.windows.WINDOW_ID_NONE) {
-    state.focused = false;
-    markAllInactiveExcept(null, at);
+  touchSeen(at);
+  if (isIgnorableWindowId(windowId)) {
+    // Ignore transient focus loss (e.g. DevTools, task switch noise) and re-check real state.
+    try {
+      const win = await chrome.windows.getLastFocused({ populate: false });
+      if (win && win.focused && !isIgnorableWindowId(win.id)) {
+        state.focused = true;
+        state.activeWindowId = win.id;
+        const [activeTab] = await chrome.tabs.query({ active: true, windowId: win.id });
+        if (activeTab && activeTab.id != null) {
+          state.activeTabId = activeTab.id;
+          ensureSessionForTab(activeTab, at);
+        } else {
+          // No reliable active tab; keep current activeTabId but don't force active wrongly.
+        }
+      } else {
+        state.focused = false;
+        state.activeTabId = null;
+      }
+    } catch (_) {
+      state.focused = false;
+      state.activeTabId = null;
+    }
+    try {
+      const idle = await chrome.idle.queryState(60);
+      if (idle) state.idleState = idle;
+    } catch (_) {}
+    markAllInactiveExcept(state.activeTabId, at);
     scheduleSave();
     return;
   }
+
   state.focused = true;
   state.activeWindowId = windowId;
   try {
     const [activeTab] = await chrome.tabs.query({ active: true, windowId });
-    if (activeTab) {
+    if (activeTab && activeTab.id != null) {
       state.activeTabId = activeTab.id;
       ensureSessionForTab(activeTab, at);
+    } else {
+      // Don't guess; reconcile later via heartbeat/snapshot.
     }
+  } catch (_) {}
+  // Also refresh idle state when focus changes
+  try {
+    const idle = await chrome.idle.queryState(60);
+    if (idle) state.idleState = idle;
   } catch (_) {}
   markAllInactiveExcept(state.activeTabId, at);
   scheduleSave();
@@ -300,7 +516,36 @@ async function handleWindowFocusChanged(windowId) {
 
 async function handleIdleStateChanged(newState) {
   const at = nowISO();
+  touchSeen(at);
+  const prev = state.idleState;
   state.idleState = newState; // 'active' | 'idle' | 'locked'
+
+  // When coming back from idle, re-confirm focused active tab
+  if (newState === 'active') {
+    try {
+      const win = await chrome.windows.getLastFocused({ populate: false });
+      if (win) {
+        state.focused = !!win.focused;
+        state.activeWindowId = win.id;
+        if (win.focused) {
+          const [activeTab] = await chrome.tabs.query({ active: true, windowId: win.id });
+          if (activeTab && activeTab.id != null) state.activeTabId = activeTab.id;
+        } else {
+          state.activeTabId = null;
+        }
+      }
+    } catch (_) {}
+  } else {
+    // idle/locked means no active usage
+    // keep activeTabId as-is but isTabActiveNow() will return false
+  }
+
+  // If the idle API is flaky and reports active but there is no focused window,
+  // force a refresh to avoid counting phantom active time.
+  if (newState === 'active') {
+    await refreshFocusAndIdle();
+  }
+
   markAllInactiveExcept(state.activeTabId, at);
   scheduleSave();
 }
@@ -340,6 +585,7 @@ function publicSession(session, at = nowISO()) {
     lastSeenAt: session.lastSeenAt,
     closeReason: session.closeReason || null,
     closedEstimated: !!session.closedEstimated,
+    openedEstimated: !!session.openedEstimated,
     ...d,
     intervals: (session.intervals || []).map(i => ({ state: i.state, startAt: i.startAt, endAt: i.endAt || null }))
   };
@@ -353,6 +599,12 @@ async function getSnapshotForTab(tabId) {
   if (tab) ensureSessionForTab(tab, at);
 
   const current = getSessionByTabId(tabId);
+  // Ensure current tab's interval reflects latest focus/idle state
+  if (current && tab) {
+    normalizeSessionTiming(current, at);
+    syncSessionActivity(current, tab.id, at);
+  }
+
   const sessions = Object.values(state.sessions)
     .sort((a, b) => new Date(b.openedAt) - new Date(a.openedAt))
     .map(s => publicSession(s, at));
@@ -381,40 +633,111 @@ async function getSnapshotForTab(tabId) {
   };
 }
 
-chrome.runtime.onInstalled.addListener(() => {
-  loadState().then(reconcile).catch(console.error);
-  chrome.alarms.create('chronotab-heartbeat', { periodInMinutes: 0.5 });
-});
-
-chrome.runtime.onStartup.addListener(() => {
-  loadState().then(reconcile).catch(console.error);
-  chrome.alarms.create('chronotab-heartbeat', { periodInMinutes: 0.5 });
-});
-
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'chronotab-heartbeat') {
-    // Periodic reconcile/save to limit loss on abrupt shutdown
-    (async () => {
-      await loadStateIfNeeded();
-      const at = nowISO();
-      // Touch lastSeenAt for open sessions
-      for (const s of Object.values(state.sessions)) s.lastSeenAt = at;
-      await saveNow();
-    })().catch(console.error);
+async function markBrowserSessionAlive() {
+  try {
+    await chrome.storage.session.set({ chronotab_epoch: true, chronotab_startedAt: Date.now() });
+  } catch (_) {
+    // storage.session may not be available in some contexts; ignore
   }
-});
+}
 
-let initialized = false;
-async function loadStateIfNeeded() {
-  if (!initialized) {
-    await loadState();
-    initialized = true;
+async function detectBrowserRestart() {
+  try {
+    const r = await chrome.storage.session.get(['chronotab_epoch']);
+    return !r || !r.chronotab_epoch;
+  } catch (_) {
+    return false;
   }
 }
 
 async function ensureInit() {
-  await loadStateIfNeeded();
+  if (initialized) return;
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    await loadState();
+    browserRestartDetected = await detectBrowserRestart();
+    await markBrowserSessionAlive();
+    initialized = true;
+  })().finally(() => { initPromise = null; });
+  return initPromise;
 }
+
+async function initAndReconcile(reason) {
+  await ensureInit();
+  await reconcile(reason);
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  initAndReconcile('installed').catch(console.error);
+  chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  initAndReconcile('startup').catch(console.error);
+  chrome.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+});
+
+function handlePossibleSuspendGap(at) {
+  const lastSeen = state.lastSeenAt;
+  if (!lastSeen) return false;
+  const gapMs = Math.max(0, new Date(at).getTime() - new Date(lastSeen).getTime());
+  if (gapMs <= SUSPEND_GAP_MS) return false;
+  // Service worker/browser was likely suspended or asleep.
+  // Do not count the unobserved gap as active time. Attribute it to inactive (untracked/unused)
+  // so totals remain consistent and we never overcount active usage.
+  for (const s of Object.values(state.sessions)) {
+    const last = (s.intervals || [])[s.intervals.length - 1];
+    if (last && !last.endAt) {
+      // Close the last known interval at lastSeen.
+      last.endAt = lastSeen;
+      const ms = Math.max(0, new Date(lastSeen) - new Date(last.startAt));
+      if (last.state === 'active') s.activeMs = (s.activeMs || 0) + ms;
+      else s.inactiveMs = (s.inactiveMs || 0) + ms;
+
+      // Add the unobserved gap as inactive (not active) to keep totals stable.
+      if (new Date(at).getTime() > new Date(lastSeen).getTime()) {
+        s.intervals.push({ state: 'inactive', startAt: lastSeen, endAt: at });
+        s.inactiveMs = (s.inactiveMs || 0) + Math.max(0, new Date(at) - new Date(lastSeen));
+      }
+    } else {
+      // No open interval; just record the gap as inactive if session exists.
+      if (new Date(at).getTime() > new Date(lastSeen).getTime()) {
+        s.intervals = s.intervals || [];
+        s.intervals.push({ state: 'inactive', startAt: lastSeen, endAt: at });
+        s.inactiveMs = (s.inactiveMs || 0) + Math.max(0, new Date(at) - new Date(lastSeen));
+      }
+    }
+    s.lastSeenAt = at;
+  }
+  return true;
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === HEARTBEAT_ALARM) {
+    (async () => {
+      await ensureInit();
+      const at = nowISO();
+      const gapDetected = handlePossibleSuspendGap(at);
+      touchSeen(at);
+      // Refresh focus/idle occasionally to correct drift
+      await refreshFocusAndIdle();
+      // If a gap was detected, start fresh intervals from "now" (not from lastSeen)
+      markAllInactiveExcept(state.activeTabId, at);
+      // Also ensure sessions have an open interval (in case we closed them due to gap)
+      if (gapDetected) {
+        for (const sid of Object.keys(state.sessions)) {
+          const s = state.sessions[sid];
+          if (!s) continue;
+          const last = (s.intervals || [])[s.intervals.length - 1];
+          if (!last || last.endAt) {
+            startInterval(s, (state.activeTabId === s.tabId && isTabActiveNow(s.tabId)) ? 'active' : 'inactive', at);
+          }
+        }
+      }
+      await saveNow();
+    })().catch(console.error);
+  }
+});
 
 // Wrap listeners to ensure state loaded (service worker may wake up)
 function wrap(handler) {
@@ -432,7 +755,7 @@ chrome.tabs.onUpdated.addListener(wrap(handleTabUpdated));
 chrome.tabs.onRemoved.addListener(wrap(handleTabRemoved));
 chrome.windows.onFocusChanged.addListener(wrap(handleWindowFocusChanged));
 chrome.idle.onStateChanged.addListener(wrap(handleIdleStateChanged));
-chrome.idle.setDetectionInterval(60);
+try { chrome.idle.setDetectionInterval(60); } catch (_) {}
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
@@ -444,7 +767,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: 'No tabId' });
         return;
       }
+      const at = nowISO();
+      touchSeen(at);
+      // Refresh real focus/idle state before reporting to avoid stale "active"
+      await refreshFocusAndIdle();
+      markAllInactiveExcept(state.activeTabId, at);
       const snapshot = await getSnapshotForTab(tabId);
+      // Save the corrected state (but don't block response too long)
+      scheduleSave();
       sendResponse({ ok: true, snapshot });
       return;
     }
@@ -455,14 +785,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === 'chronotab:deleteAll') {
-      const at = nowISO();
-      // close current sessions into history? No, "delete" means remove records.
       state.history = [];
-      // Reset sessions but keep current tabs tracked fresh
       state.sessions = {};
       state.tabToSession = {};
       await saveNow();
-      await reconcile();
+      await reconcile('deleteAll');
       sendResponse({ ok: true });
       return;
     }
@@ -477,8 +804,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true; // async
 });
 
-// Initial load when service worker starts
-ensureInit().then(() => {
-  // Only reconcile if we have never reconciled or have no sessions mapped
-  reconcile().catch(console.error);
-}).catch(console.error);
+// Initial load when service worker starts/wakes
+(async () => {
+  await ensureInit();
+  // On service worker wake (not browser restart), do a light reconcile to sync real state.
+  // On browser restart, reconcile() will also close stale sessions using lastSeenAt.
+  await reconcile(browserRestartDetected ? 'startup' : 'wakeup');
+})().catch(console.error);
+
+
+
+
+
+
+
+
+
+
+
+

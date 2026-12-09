@@ -255,17 +255,27 @@
     if (!session) return { openMs: 0, activeMs: 0, inactiveMs: 0 };
     const now = Date.now();
     let activeMs = 0, inactiveMs = 0;
-    for (const itv of (session.intervals || [])) {
+    const intervals = Array.isArray(session.intervals) ? session.intervals : [];
+    for (const itv of intervals) {
       const start = new Date(itv.startAt).getTime();
       const end = new Date(itv.endAt || now).getTime();
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
       const ms = Math.max(0, end - start);
       if (itv.state === 'active') activeMs += ms; else inactiveMs += ms;
     }
-    if (!session.intervals || session.intervals.length === 0) {
+    if (intervals.length === 0) {
       activeMs = session.activeMs || 0;
       inactiveMs = session.inactiveMs || 0;
     }
-    const openMs = Math.max(0, now - new Date(session.openedAt).getTime());
+    const openedAt = new Date(session.openedAt).getTime();
+    const openMs = Math.max(0, (Number.isFinite(openedAt) ? now - openedAt : 0));
+    // Guard against rounding drift making sum exceed openMs
+    const sum = activeMs + inactiveMs;
+    if (sum > openMs && sum > 0) {
+      const scale = openMs / sum;
+      activeMs = Math.floor(activeMs * scale);
+      inactiveMs = Math.max(0, openMs - activeMs);
+    }
     return { openMs, activeMs, inactiveMs };
   }
 
@@ -494,3 +504,4 @@
   // Initial fetch
   fetchSnapshot();
 })();
+
