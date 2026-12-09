@@ -21,6 +21,12 @@ It records when tabs are opened, actively used, left unused, closed, and reopene
 - **Local persistence** via `chrome.storage.local` (no external server).
 - **Service worker restart reconciliation** using alarms and tab queries.
 
+## Languages
+
+- JavaScript
+- HTML
+- CSS
+  
 ## How time is measured
 
 - **Tab age (Open)**: time since the tab was opened (keeps counting while the tab is in the background).
@@ -67,21 +73,3 @@ It records when tabs are opened, actively used, left unused, closed, and reopene
 - The extension does **not** collect page content, keystrokes, or form data.
 - No data is sent to any server.
 
-## Limitations / notes
-
-- Browser-internal pages (like `chrome://` or the Edge extensions page) may not allow content script overlays; the popup still works.
-- If the browser shuts down abruptly, the exact close time of open tabs may be unknown. ChronoTab marks such sessions as *closed (estimated)* during reconciliation.
-- Active/unused time is based on focus and idle signals.
-
-## MVP alignment with proposal
-
-This MVP implements the core proposal:
-- tab open/activate/update/close tracking
-- active vs. unused duration based on focus + idle
-- live HH:MM:SS tab-age overlay
-- click-to-expand details for open tabs and closed history
-- local timestamp-based persistence
-
-## License
-
-MIT (add a LICENSE file if you want to specify terms explicitly).
