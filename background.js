@@ -37,7 +37,9 @@ function defaultState() {
     activeWindowId: null,
     focused: true,
     idleState: 'active', // 'active' | 'idle' | 'locked'
-    lastSeenAt: null     // global last-seen timestamp (ISO)
+    lastSeenAt: null,    // global last-seen timestamp (ISO)
+    lastActiveSignalAt: null, // last time a visible active tab signaled activity
+    lastActiveSignalTabId: null
   };
 }
 
@@ -824,6 +826,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       touchSeen(at);
       // Refresh real focus/idle state before reporting to avoid stale "active"
       await refreshFocusAndIdle();
+
+      // Strong signal from the page itself: a visible active tab is the one the user is using.
+      if (msg.client && msg.client.visible && sender && sender.tab && sender.tab.id === tabId && sender.tab.active) {
+        state.focused = true;
+        state.activeWindowId = sender.tab.windowId;
+        state.activeTabId = tabId;
+        state.idleState = 'active';
+      } else {
+        // Trust the requesting tab when it is clearly active in a focused window.
+        try {
+          const tab = await chrome.tabs.get(tabId);
+          if (tab && tab.active && tab.windowId != null && !isIgnorableWindowId(tab.windowId)) {
+            const win = await chrome.windows.get(tab.windowId);
+            if (win && win.focused) {
+              state.focused = true;
+              state.activeWindowId = tab.windowId;
+              state.activeTabId = tab.id;
+            }
+          }
+        } catch (_) {}
+      }
+
       markAllInactiveExcept(state.activeTabId, at);
       const snapshot = await getSnapshotForTab(tabId);
       // Save the corrected state (but don't block response too long)
@@ -848,6 +872,63 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     if (msg.type === 'chronotab:ping') {
       sendResponse({ ok: true, now: nowISO() });
+      return;
+    }
+    if (msg.type === 'chronotab:visibility') {
+      const tab = sender && sender.tab;
+      if (tab && tab.id != null) {
+        const at = nowISO();
+        touchSeen(at);
+        const visible = !!msg.visible;
+        const hasFocus = !!msg.hasFocus;
+        const activeInWindow = !!tab.active;
+        if (visible && (hasFocus || activeInWindow)) {
+          state.focused = true;
+          state.activeWindowId = tab.windowId;
+          state.activeTabId = tab.id;
+          state.idleState = 'active';
+          ensureSessionForTab(tab, at);
+          markAllInactiveExcept(tab.id, at);
+          scheduleSave();
+          sendResponse({ ok: true, state: 'active' });
+          return;
+        }
+        // Only mark inactive when this tab is no longer the visible active tab.
+        if (!visible || (state.activeTabId === tab.id && !activeInWindow)) {
+          if (state.activeTabId === tab.id) {
+            const session = getSessionByTabId(tab.id);
+            if (session) startInterval(session, 'inactive', at);
+            // Don't guess a new active tab here; snapshot/heartbeat will reconcile.
+          }
+        }
+        scheduleSave();
+        sendResponse({ ok: true, state: 'inactive' });
+        return;
+      }
+      sendResponse({ ok: false, error: 'No sender tab' });
+      return;
+    }
+    if (msg.type === 'chronotab:activity') {
+      const tab = sender && sender.tab;
+      if (tab && tab.id != null) {
+        const at = nowISO();
+        touchSeen(at);
+        // Activity inside a visible tab means it's actively used.
+        if (msg.visible !== false) {
+          state.focused = true;
+          state.activeWindowId = tab.windowId;
+          state.activeTabId = tab.id;
+          state.idleState = 'active';
+          state.lastActiveSignalAt = at;
+          state.lastActiveSignalTabId = tab.id;
+          ensureSessionForTab(tab, at);
+          markAllInactiveExcept(tab.id, at);
+          scheduleSave();
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      sendResponse({ ok: false, error: 'No sender tab' });
       return;
     }
   })().catch((e) => {

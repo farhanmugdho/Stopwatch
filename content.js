@@ -418,7 +418,10 @@
 
   async function fetchSnapshot() {
     try {
-      const res = await chrome.runtime.sendMessage({ type: 'chronotab:getSnapshot' });
+      const res = await chrome.runtime.sendMessage({
+        type: 'chronotab:getSnapshot',
+        client: { visible: document.visibilityState === 'visible', hasFocus: document.hasFocus() }
+      });
       if (res && res.ok) {
         snapshot = res.snapshot;
         renderPill();
@@ -427,6 +430,31 @@
     } catch (e) {
       // Extension context may be invalidated on reload; ignore quietly
     }
+  }
+
+  function reportVisibility() {
+    try {
+      chrome.runtime.sendMessage({
+        type: 'chronotab:visibility',
+        visible: document.visibilityState === 'visible',
+        hasFocus: document.hasFocus()
+      }, () => {});
+    } catch (_) {}
+  }
+
+  let lastActivityPing = 0;
+  function reportActivity(force = false) {
+    const now = Date.now();
+    if (!force && now - lastActivityPing < 15000) return;
+    if (document.visibilityState !== 'visible') return;
+    lastActivityPing = now;
+    try {
+      chrome.runtime.sendMessage({
+        type: 'chronotab:activity',
+        visible: true,
+        hasFocus: document.hasFocus()
+      }, () => {});
+    } catch (_) {}
   }
 
   function setView(view) {
@@ -496,7 +524,18 @@
 
   refreshTimer = setInterval(fetchSnapshot, 5000);
 
+  // Report visibility/focus so background can mark active/unused accurately (Gmail etc.)
+  document.addEventListener('visibilitychange', () => { reportVisibility(); if (document.visibilityState === 'visible') reportActivity(true); }, true);
+  window.addEventListener('focus', () => { reportVisibility(); reportActivity(true); }, true);
+  window.addEventListener('blur', reportVisibility, true);
+  // User activity is a strong signal this tab is actually being used (helps when focus signals are flaky).
+  ['pointerdown','keydown','scroll','touchstart'].forEach(evt => {
+    document.addEventListener(evt, () => reportActivity(false), { capture: true, passive: true });
+  });
+
   // Initial fetch
+  reportVisibility();
+  reportActivity(true);
   fetchSnapshot();
 })();
 
