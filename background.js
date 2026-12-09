@@ -160,10 +160,17 @@ function startInterval(session, kind, startAt) {
 }
 
 function isTabActiveNow(tabId) {
-  // Active = this tab is the active tab in a focused browser window and the system is not locked.
-  // We intentionally treat Chrome idle (no keyboard/mouse input) as still active when the tab
-  // is visibly focused, so passive reading/watching is not counted as "unused".
-  return state.focused && state.activeTabId === tabId && state.idleState !== 'locked';
+  // Active = this tab is the currently used tab and the system is not locked.
+  // We treat a visible/active tab as active even if OS idle timer fired (passive reading/watching).
+  if (state.idleState === 'locked') return false;
+  if (state.activeTabId !== tabId) return false;
+  if (state.focused) return true;
+  // Focus APIs can be flaky; trust a recent visibility/activity signal from the page.
+  if (state.lastActiveSignalTabId === tabId && state.lastActiveSignalAt) {
+    const age = Date.now() - new Date(state.lastActiveSignalAt).getTime();
+    if (age >= 0 && age < 60000) return true;
+  }
+  return false;
 }
 
 function syncSessionActivity(session, tabId, at) {

@@ -4,6 +4,7 @@
   const inactiveVal = document.getElementById('inactive-val');
   const metaDomain = document.getElementById('meta-domain');
   const metaOpened = document.getElementById('meta-opened');
+  const metaDomainTotal = document.getElementById('meta-domain-total');
   const listEl = document.getElementById('list');
   const refreshBtn = document.getElementById('refresh');
   const statusPill = document.getElementById('status-pill');
@@ -88,6 +89,7 @@
       inactiveVal.textContent = '--:--:--';
       metaDomain.textContent = 'No data for this tab';
       metaOpened.textContent = 'Opened: —';
+      metaDomainTotal.textContent = 'This site total: —';
       statusPill.textContent = 'No data';
       statusPill.style.color = '#fca5a5';
       statusPill.style.background = 'rgba(252,165,165,0.1)';
@@ -100,6 +102,15 @@
     inactiveVal.textContent = fmtDuration(inactiveMs);
     metaDomain.textContent = cur.domain || 'unknown';
     metaOpened.textContent = `Opened: ${fmtLocal(cur.openedAt)}`;
+
+    const domain = cur.domain || 'unknown';
+    const all = [...(snapshot.sessions || []), ...(snapshot.history || [])].filter(s => (s.domain || 'unknown') === domain);
+    let domOpen = 0, domActive = 0, domInactive = 0;
+    for (const s of all) {
+      const live = (s.closedAt ? { openMs: s.openMs, activeMs: s.activeMs, inactiveMs: s.inactiveMs } : computeLive(s));
+      domOpen += live.openMs || 0; domActive += live.activeMs || 0; domInactive += live.inactiveMs || 0;
+    }
+    metaDomainTotal.textContent = `This site total: ${fmtDuration(domOpen)} (active ${fmtDuration(domActive)} • unused ${fmtDuration(domInactive)})`;
 
     const last = (cur.intervals || [])[cur.intervals.length - 1];
     const isActive = last && !last.endAt && last.state === 'active' && snapshot.meta && snapshot.meta.focused && snapshot.meta.idleState !== 'locked';
