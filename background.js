@@ -637,10 +637,21 @@ function computeDurations(session, at = nowISO()) {
   const openedAt = new Date(session.openedAt).getTime();
   const endAt = new Date(session.closedAt || at).getTime();
   const openMs = Math.max(0, endAt - (Number.isFinite(openedAt) ? openedAt : endAt));
-  // Clamp active to openMs
+
+  // Sanity clamps (do not derive one from the other; that hides real tracking errors).
+  if (activeMs < 0) activeMs = 0;
+  if (inactiveMs < 0) inactiveMs = 0;
   if (activeMs > openMs) activeMs = openMs;
-  // Derive unused as remainder so totals always reconcile (avoids "messy" gaps/drift).
-  inactiveMs = Math.max(0, openMs - activeMs);
+  if (inactiveMs > openMs) inactiveMs = openMs;
+  const sum = activeMs + inactiveMs;
+  if (sum > openMs && sum > 0) {
+    // Prefer preserving active, trim inactive first.
+    const overflow = sum - openMs;
+    const trimInactive = Math.min(inactiveMs, overflow);
+    inactiveMs -= trimInactive;
+    const remainingOverflow = overflow - trimInactive;
+    if (remainingOverflow > 0) activeMs = Math.max(0, activeMs - remainingOverflow);
+  }
   return { openMs, activeMs, inactiveMs };
 }
 
