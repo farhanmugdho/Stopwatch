@@ -862,39 +862,44 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // Refresh real focus/idle state before reporting to avoid stale "active"
       await refreshFocusAndIdle();
 
-      // Strong signal from the page itself: a visible tab that is the active tab is being used.
-      // This takes priority over chrome.windows focus heuristics which can be flaky.
-      if (msg.client && msg.client.visible && sender && sender.tab && sender.tab.id === tabId) {
-        if (sender.tab.active) {
-          state.focused = true;
-          state.activeWindowId = sender.tab.windowId;
-          state.activeTabId = tabId;
-          state.idleState = 'active';
-          state.lastActiveSignalAt = at;
-          state.lastActiveSignalTabId = tabId;
+      // Strongest signal: the page itself reports it is visible and is the active tab.
+      // This fixes flaky window.focused behavior (common cause of inverted active/unused).
+      const pageVisible = !!(msg && msg.client && msg.client.visible);
+      if (pageVisible && sender && sender.tab && sender.tab.id === tabId && sender.tab.active) {
+        state.focused = true;
+        state.activeWindowId = sender.tab.windowId;
+        state.activeTabId = tabId;
+        if (state.idleState === 'locked') {
+          // keep locked
         } else {
-          // Visible but not active tab (rare) - do not mark active.
+          state.idleState = 'active';
         }
+        state.lastActiveSignalAt = at;
+        state.lastActiveSignalTabId = tabId;
       } else {
         // Fallback: trust the requesting tab when it is clearly active in a focused window.
         try {
           const tab = await chrome.tabs.get(tabId);
           if (tab && tab.active && tab.windowId != null && !isIgnorableWindowId(tab.windowId)) {
             const win = await chrome.windows.get(tab.windowId);
-            const pageVisible = !!(msg && msg.client && msg.client.visible);
-            if (win && win.focused) {
+            if ((win && win.focused) || pageVisible) {
               state.focused = true;
               state.activeWindowId = tab.windowId;
               state.activeTabId = tab.id;
-            } else if (pageVisible) {
-              // Page says it's visible; treat as active even if window.focused is unreliable.
-              state.focused = true;
-              state.activeWindowId = tab.windowId;
-              state.activeTabId = tab.id;
-              state.idleState = 'active';
-              state.lastActiveSignalAt = at;
-              state.lastActiveSignalTabId = tabId;
+              if (pageVisible && state.idleState !== 'locked') state.idleState = 'active';
+              if (pageVisible) {
+                state.lastActiveSignalAt = at;
+                state.lastActiveSignalTabId = tab.id;
+              }
             }
+          } else if (pageVisible && tab && tab.active) {
+            // Last resort: visible active tab, even if window focus is unknown.
+            state.focused = true;
+            state.activeWindowId = tab.windowId;
+            state.activeTabId = tab.id;
+            if (state.idleState !== 'locked') state.idleState = 'active';
+            state.lastActiveSignalAt = at;
+            state.lastActiveSignalTabId = tab.id;
           }
         } catch (_) {}
       }

@@ -184,6 +184,7 @@
         <div style="display:flex; gap:6px;">
           <button class="btn" id="refresh-btn" title="Refresh">Refresh</button>
           <button class="btn danger" id="clear-history-btn" title="Clear closed-session history">Clear history</button>
+          <button class="btn danger" id="reset-btn" title="Reset all tracking data">Reset</button>
         </div>
       </div>
     </div>
@@ -209,6 +210,7 @@
   const panelSub = shadow.getElementById('panel-sub');
   const refreshBtn = shadow.getElementById('refresh-btn');
   const clearHistoryBtn = shadow.getElementById('clear-history-btn');
+  const resetBtn = shadow.getElementById('reset-btn');
 
   let snapshot = null;
   let selectedView = 'open';
@@ -498,6 +500,15 @@
     e.preventDefault(); e.stopPropagation();
     try {
       await chrome.runtime.sendMessage({ type: 'chronotab:deleteHistory' });
+      await fetchSnapshot();
+    } catch (_) {}
+  });
+
+  resetBtn.addEventListener('click', async (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (!confirm('Reset all ChronoTab tracking data?')) return;
+    try {
+      await chrome.runtime.sendMessage({ type: 'chronotab:deleteAll' });
       await fetchSnapshot();
     } catch (_) {}
   });
