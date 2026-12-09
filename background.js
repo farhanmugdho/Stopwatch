@@ -968,11 +968,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const visible = !!msg.visible;
         const hasFocus = !!msg.hasFocus;
         const activeInWindow = !!tab.active;
-        if (visible && (hasFocus || activeInWindow)) {
+        if (visible && activeInWindow) {
           state.focused = true;
           state.activeWindowId = tab.windowId;
           state.activeTabId = tab.id;
-          state.idleState = 'active';
+          if (state.idleState !== 'locked') state.idleState = 'active';
           state.lastActiveSignalAt = at;
           state.lastActiveSignalTabId = tab.id;
           ensureSessionForTab(tab, at);
