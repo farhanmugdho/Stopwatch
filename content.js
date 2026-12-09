@@ -533,6 +533,15 @@
     document.addEventListener(evt, () => reportActivity(false), { capture: true, passive: true });
   });
 
+  // Periodic visible ping keeps background state accurate when focus events are missed.
+  setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      reportVisibility();
+      // Light activity ping only when tab is visible; counts as active presence.
+      reportActivity(false);
+    }
+  }, 15000);
+
   // Initial fetch
   reportVisibility();
   reportActivity(true);

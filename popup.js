@@ -102,7 +102,7 @@
     metaOpened.textContent = `Opened: ${fmtLocal(cur.openedAt)}`;
 
     const last = (cur.intervals || [])[cur.intervals.length - 1];
-    const isActive = last && !last.endAt && last.state === 'active' && snapshot.meta && snapshot.meta.focused && snapshot.meta.idleState === 'active';
+    const isActive = last && !last.endAt && last.state === 'active' && snapshot.meta && snapshot.meta.focused && snapshot.meta.idleState !== 'locked';
     statusPill.textContent = isActive ? 'Active now' : 'Unused now';
     statusPill.style.color = isActive ? '#86efac' : '#fcd34d';
     statusPill.style.background = isActive ? 'rgba(134,239,172,0.12)' : 'rgba(252,211,77,0.12)';

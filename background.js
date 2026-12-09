@@ -160,7 +160,10 @@ function startInterval(session, kind, startAt) {
 }
 
 function isTabActiveNow(tabId) {
-  return state.focused && state.idleState === 'active' && state.activeTabId === tabId;
+  // Active = this tab is the active tab in a focused browser window and the system is not locked.
+  // We intentionally treat Chrome idle (no keyboard/mouse input) as still active when the tab
+  // is visibly focused, so passive reading/watching is not counted as "unused".
+  return state.focused && state.activeTabId === tabId && state.idleState !== 'locked';
 }
 
 function syncSessionActivity(session, tabId, at) {
@@ -776,6 +779,24 @@ chrome.alarms.onAlarm.addListener((alarm) => {
       touchSeen(at);
       // Refresh focus/idle occasionally to correct drift
       await refreshFocusAndIdle();
+
+      // If we recently got real user activity from a visible tab, trust it over flaky focus APIs.
+      // (Content script sends activity signals only on user interaction.)
+      try {
+        if (state.lastActiveSignalAt && state.lastActiveSignalTabId != null) {
+          const age = Date.now() - new Date(state.lastActiveSignalAt).getTime();
+          if (age >= 0 && age < 45000) {
+            const tab = await chrome.tabs.get(state.lastActiveSignalTabId);
+            if (tab && tab.active) {
+              state.focused = true;
+              state.activeWindowId = tab.windowId;
+              state.activeTabId = tab.id;
+              state.idleState = 'active';
+            }
+          }
+        }
+      } catch (_) {}
+
       // If a gap was detected, start fresh intervals from "now" (not from lastSeen)
       markAllInactiveExcept(state.activeTabId, at);
       // Also ensure sessions have an open interval (in case we closed them due to gap)
