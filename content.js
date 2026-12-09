@@ -269,13 +269,8 @@
     }
     const openedAt = new Date(session.openedAt).getTime();
     const openMs = Math.max(0, (Number.isFinite(openedAt) ? now - openedAt : 0));
-    // Guard against rounding drift making sum exceed openMs
-    const sum = activeMs + inactiveMs;
-    if (sum > openMs && sum > 0) {
-      const scale = openMs / sum;
-      activeMs = Math.floor(activeMs * scale);
-      inactiveMs = Math.max(0, openMs - activeMs);
-    }
+    if (activeMs > openMs) activeMs = openMs;
+    inactiveMs = Math.max(0, openMs - activeMs);
     return { openMs, activeMs, inactiveMs };
   }
 
@@ -504,4 +499,5 @@
   // Initial fetch
   fetchSnapshot();
 })();
+
 

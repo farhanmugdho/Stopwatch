@@ -283,6 +283,8 @@ async function reconcile(reason = 'reconcile') {
   const at = nowISO();
   const lastSeen = state.lastSeenAt;
   const restartGap = browserRestartDetected;
+  const suspendGap = !!state.suspendGapDetected;
+  state.suspendGapDetected = false;
 
   let tabs = [];
   try {
@@ -295,8 +297,8 @@ async function reconcile(reason = 'reconcile') {
   const seenTabIds = new Set();
 
   // Detect service-worker suspension gap (missed heartbeats) on wake/reconcile.
-  let gapDetected = false;
-  if (!restartGap && lastSeen) {
+  let gapDetected = !!suspendGap;
+  if (!gapDetected && !restartGap && lastSeen) {
     const gapMs = Math.max(0, new Date(at).getTime() - new Date(lastSeen).getTime());
     if (gapMs > SUSPEND_GAP_MS) {
       gapDetected = true;
@@ -307,19 +309,8 @@ async function reconcile(reason = 'reconcile') {
           const ms = Math.max(0, new Date(lastSeen) - new Date(last.startAt));
           if (last.state === 'active') s.activeMs = (s.activeMs || 0) + ms;
           else s.inactiveMs = (s.inactiveMs || 0) + ms;
-          // Attribute the unobserved gap to inactive (not active) so we do not overcount.
-          if (new Date(at).getTime() > new Date(lastSeen).getTime()) {
-            s.intervals.push({ state: 'inactive', startAt: lastSeen, endAt: at });
-            s.inactiveMs = (s.inactiveMs || 0) + Math.max(0, new Date(at) - new Date(lastSeen));
-          }
-        } else {
-          if (new Date(at).getTime() > new Date(lastSeen).getTime()) {
-            s.intervals = s.intervals || [];
-            s.intervals.push({ state: 'inactive', startAt: lastSeen, endAt: at });
-            s.inactiveMs = (s.inactiveMs || 0) + Math.max(0, new Date(at) - new Date(lastSeen));
-          }
         }
-        s.lastSeenAt = at;
+        s.lastSeenAt = lastSeen;
       }
     }
   }
@@ -553,21 +544,27 @@ async function handleIdleStateChanged(newState) {
 function computeDurations(session, at = nowISO()) {
   let activeMs = 0;
   let inactiveMs = 0;
-  for (const itv of (session.intervals || [])) {
+  const intervals = Array.isArray(session.intervals) ? session.intervals : [];
+  for (const itv of intervals) {
     const start = new Date(itv.startAt).getTime();
     const end = new Date(itv.endAt || at).getTime();
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
     const ms = Math.max(0, end - start);
     if (itv.state === 'active') activeMs += ms;
     else inactiveMs += ms;
   }
   // Fallback to accumulated if intervals missing
-  if (!session.intervals || session.intervals.length === 0) {
+  if (intervals.length === 0) {
     activeMs = session.activeMs || 0;
     inactiveMs = session.inactiveMs || 0;
   }
   const openedAt = new Date(session.openedAt).getTime();
   const endAt = new Date(session.closedAt || at).getTime();
-  const openMs = Math.max(0, endAt - openedAt);
+  const openMs = Math.max(0, endAt - (Number.isFinite(openedAt) ? openedAt : endAt));
+  // Clamp active to openMs
+  if (activeMs > openMs) activeMs = openMs;
+  // Derive unused as remainder so totals always reconcile (avoids "messy" gaps/drift).
+  inactiveMs = Math.max(0, openMs - activeMs);
   return { openMs, activeMs, inactiveMs };
 }
 
@@ -657,6 +654,26 @@ async function ensureInit() {
     await loadState();
     browserRestartDetected = await detectBrowserRestart();
     await markBrowserSessionAlive();
+    // Close dangling open intervals if the worker was suspended for a long time.
+    // This prevents counting the whole suspension gap as active/unused.
+    if (!browserRestartDetected && state.lastSeenAt) {
+      const at = nowISO();
+      const gapMs = Math.max(0, new Date(at).getTime() - new Date(state.lastSeenAt).getTime());
+      if (gapMs > SUSPEND_GAP_MS) {
+        for (const s of Object.values(state.sessions)) {
+          const last = (s.intervals || [])[s.intervals.length - 1];
+          if (last && !last.endAt) {
+            last.endAt = state.lastSeenAt;
+            const ms = Math.max(0, new Date(state.lastSeenAt) - new Date(last.startAt));
+            if (last.state === 'active') s.activeMs = (s.activeMs || 0) + ms;
+            else s.inactiveMs = (s.inactiveMs || 0) + ms;
+          }
+          s.lastSeenAt = state.lastSeenAt;
+        }
+        // leave lastSeenAt as-is; reconcile() will move it forward and start new intervals
+        state.suspendGapDetected = true;
+      }
+    }
     initialized = true;
   })().finally(() => { initPromise = null; });
   return initPromise;
@@ -683,31 +700,16 @@ function handlePossibleSuspendGap(at) {
   const gapMs = Math.max(0, new Date(at).getTime() - new Date(lastSeen).getTime());
   if (gapMs <= SUSPEND_GAP_MS) return false;
   // Service worker/browser was likely suspended or asleep.
-  // Do not count the unobserved gap as active time. Attribute it to inactive (untracked/unused)
-  // so totals remain consistent and we never overcount active usage.
+  // Do not count the unobserved gap. Close open intervals at lastSeen; the gap remains unrecorded.
   for (const s of Object.values(state.sessions)) {
     const last = (s.intervals || [])[s.intervals.length - 1];
     if (last && !last.endAt) {
-      // Close the last known interval at lastSeen.
       last.endAt = lastSeen;
       const ms = Math.max(0, new Date(lastSeen) - new Date(last.startAt));
       if (last.state === 'active') s.activeMs = (s.activeMs || 0) + ms;
       else s.inactiveMs = (s.inactiveMs || 0) + ms;
-
-      // Add the unobserved gap as inactive (not active) to keep totals stable.
-      if (new Date(at).getTime() > new Date(lastSeen).getTime()) {
-        s.intervals.push({ state: 'inactive', startAt: lastSeen, endAt: at });
-        s.inactiveMs = (s.inactiveMs || 0) + Math.max(0, new Date(at) - new Date(lastSeen));
-      }
-    } else {
-      // No open interval; just record the gap as inactive if session exists.
-      if (new Date(at).getTime() > new Date(lastSeen).getTime()) {
-        s.intervals = s.intervals || [];
-        s.intervals.push({ state: 'inactive', startAt: lastSeen, endAt: at });
-        s.inactiveMs = (s.inactiveMs || 0) + Math.max(0, new Date(at) - new Date(lastSeen));
-      }
     }
-    s.lastSeenAt = at;
+    s.lastSeenAt = lastSeen;
   }
   return true;
 }
@@ -811,6 +813,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // On browser restart, reconcile() will also close stale sessions using lastSeenAt.
   await reconcile(browserRestartDetected ? 'startup' : 'wakeup');
 })().catch(console.error);
+
+
+
+
+
+
+
 
 
 
